@@ -16,7 +16,7 @@ class PerceptionProvenanceNode {
     [object[]]$JustifyingContradictions
     [object]$DeltaBefore
     [object]$DeltaAfter
-    [string]$Outcome  # 'kept', 'rejected', 'inapplicable'
+    [string]$Outcome  # 'kept', 'rejected', 'inapplicable', 'deferred'
     [object]$Proposal
     [Representation]$Representation
 
@@ -117,8 +117,8 @@ class PerceptionStore {
         [string]$outcome,
         [object]$proposal
     ) {
-        if ($outcome -notin @('kept', 'rejected', 'inapplicable')) {
-            throw "Invalid outcome: '$outcome'. Must be 'kept', 'rejected', or 'inapplicable'."
+        if ($outcome -notin @('kept', 'rejected', 'inapplicable', 'deferred')) {
+            throw "Invalid outcome: '$outcome'."
         }
 
         # Retain explanation structure without sharing mutable proposal inputs.

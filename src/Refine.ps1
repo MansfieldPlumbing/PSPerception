@@ -227,21 +227,29 @@ function Invoke-PerceptRefine {
         for ($i=0;$i -lt $Experience.Count;$i++) {
             $record=$Experience[$i];$prediction=$currentMeasure.ReplayHistory[$i]
             $claims=@();$dependencies=@()
-            if ($null -ne $record.PSObject.Properties['Justifications']) { $claims=@($record.Justifications) }
-            if ($null -ne $record.PSObject.Properties['ActiveAssumptions']) { $dependencies=@($record.ActiveAssumptions) }
+            # The predictor may report which assumptions actually produced its
+            # result. An explicitly empty predictor projection must not inherit
+            # stale assumptions from an observation adapter.
+            if ($null -ne $prediction.PSObject.Properties['Justifications']) { $claims=@($prediction.Justifications) }
+            elseif ($null -ne $record.PSObject.Properties['Justifications']) { $claims=@($record.Justifications) }
+            if ($null -ne $prediction.PSObject.Properties['ActiveAssumptions']) { $dependencies=@($prediction.ActiveAssumptions) }
+            elseif ($null -ne $record.PSObject.Properties['ActiveAssumptions']) { $dependencies=@($record.ActiveAssumptions) }
             $claims+= [pscustomobject]@{Id='/refine/prediction';DependsOn=$dependencies;Relation=$null;From=$null;To=$null}
             $expected=[Convert]::ToString($prediction.PredictedDelta,[Globalization.CultureInfo]::InvariantCulture)
             $observed=[Convert]::ToString($prediction.ActualDelta,[Globalization.CultureInfo]::InvariantCulture)
-            $expectation=New-PerceptExpectation -Specimen $record.SpecimenName -RepresentationId $Store.Current.Id -PredictedOutcome $expected -ActiveAssumptions @('/refine/prediction') -Justifications $claims
-            $surprise=Measure-PerceptSurprise $expectation $observed
+            $observation=$record
+            if ($null -ne $record.PSObject.Properties['OriginalWitness']) { $observation=$record.OriginalWitness }
+            $expectation=New-PerceptExpectation -Specimen $record.SpecimenName -RepresentationId $Store.Current.Id -PredictedOutcome $expected -ActiveAssumptions @('/refine/prediction') -Justifications $claims -Observation $observation
+            $surprise=Measure-PerceptSurprise $expectation $observed -Observation $observation
             $attribution=Get-SurpriseAttribution $surprise
             if ($surprise.Mismatch) { $attributions.Add($attribution) }
             $Store.RecordReceipt((New-PerceptionReceipt -Case ('prediction:'+ $record.SpecimenName) -ReferenceChoice $observed -CandidateChoice $expected -Before $expectation -After $surprise -Outcome $(if ($surprise.Mismatch) {'rejected'} else {'kept'}) -CompiledConsequence $attribution))
         }
+        $patternGroups=@(Get-AttributedPerceptPatterns $attributions.ToArray())
+        # Legacy single-pattern view is valid only for one symbolic graph shape.
         $pattern=@()
-        foreach ($attribution in $attributions) {
-            if ($attribution.Pattern.Count -gt 0) { $pattern=$attribution.Pattern;break }
-        }
+        if ($patternGroups.Count -eq 1 -and $patternGroups[0].Matchable) { $pattern=@($patternGroups[0].Pattern) }
+        $compareAll=$GreedyBest.IsPresent -or $patternGroups.Count -gt 1
 
         # Target: zero contradictions and calibrated predictions
         if ($currentMeasure.Contradictions -eq 0 -and $currentMeasure.PredictionError -eq 0) {
@@ -270,7 +278,7 @@ function Invoke-PerceptRefine {
         }
 
         # If representation collision: percept candidates come ONLY from differing attributes
-        $diffAttrs = Get-DifferingObservationAttributes -Collisions $collisions -CurrentRepresentation $currentRep
+        $diffAttrs = [string[]]@(Get-DifferingObservationAttributes -Collisions $collisions -CurrentRepresentation $currentRep)
         if ($null -ne $currentMeasure.PSObject.Properties['CandidateAttributes']) {
             $diffAttrs=[string[]]@($diffAttrs | Where-Object {$_ -cin $currentMeasure.CandidateAttributes})
         }
@@ -300,11 +308,24 @@ function Invoke-PerceptRefine {
         # Step 3: Propose from the store first, then from a fixed percept grammar
         $candidateProposals = [System.Collections.Generic.List[RepresentationMutation]]::new()
 
-        if ($pattern.Count -gt 0) {
-            $retrieved=Get-AnalogicalPerceptProposals -Pattern $pattern -Store $Store -InferRelationBindings
+        $remainingBindings=4096
+        $nominated=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($group in $patternGroups) {
+            if (-not $group.Matchable) {
+                $Store.RecordReceipt((New-PerceptionReceipt -Case 'analogy:unsearched' -Before $group -Outcome 'inapplicable' -CompiledConsequence $group.SkipReason))
+                continue
+            }
+            if ($remainingBindings -le 0) {
+                $Store.RecordReceipt((New-PerceptionReceipt -Case 'analogy:unsearched' -Before $group -Outcome 'inapplicable' -CompiledConsequence 'BindingBudgetExhausted'))
+                continue
+            }
+            $retrieved=Get-AnalogicalPerceptProposals -Pattern $group.Pattern -Store $Store -InferRelationBindings -BindingBudget $remainingBindings
+            $remainingBindings-=$retrieved.BindingAttempts
+            $Store.RecordReceipt((New-PerceptionReceipt -Case 'analogy:retrieval' -Before $group -After $retrieved -Outcome 'inapplicable' -CompiledConsequence 'ProposalOnly'))
+            if (@($retrieved.Proposals | Where-Object BindingStatus -eq 'Ambiguous').Count -gt 0) { $compareAll=$true }
             foreach ($bound in $retrieved.Proposals) {
                 $candidate=$bound.Mutation
-                if (@($candidate.Arguments | Where-Object { $_ -notin $diffAttrs }).Count -eq 0 -and -not $triedMutationsOnNode[$activeNode.Id].Contains($candidate.ToString())) {
+                if (@($candidate.Arguments | Where-Object { $_ -notin $diffAttrs }).Count -eq 0 -and -not $triedMutationsOnNode[$activeNode.Id].Contains($candidate.ToString()) -and $nominated.Add($candidate.ToString())) {
                     $candidateProposals.Add($candidate)
                 }
             }
@@ -321,7 +342,7 @@ function Invoke-PerceptRefine {
                         if ($arg -in $diffAttrs) { $usesDiffAttr = $true; break }
                     }
                     if ($usesDiffAttr) {
-                        $candidateProposals.Add($node.Proposal)
+                        if ($nominated.Add($propStr)) { $candidateProposals.Add((Copy-RepresentationMutation $node.Proposal)) }
                     }
                 }
             }
@@ -333,7 +354,7 @@ function Invoke-PerceptRefine {
         foreach ($gp in $grammarProposals) {
             $gpStr = $gp.ToString()
             if (-not $triedMutationsOnNode[$activeNode.Id].Contains($gpStr)) {
-                $candidateProposals.Add($gp)
+                if ($nominated.Add($gpStr)) { $candidateProposals.Add($gp) }
             }
         }
 
@@ -363,10 +384,10 @@ function Invoke-PerceptRefine {
                 [void]$triedMutationsOnNode[$activeNode.Id].Add($candidate.ToString())
                 continue
             }
-            if (-not $GreedyBest) { $proposal=$candidate;break }
+            if (-not $compareAll) { $proposal=$candidate;break }
             [void]$triedMutationsOnNode[$activeNode.Id].Add($candidate.ToString())
             $candidate.EvidenceIdentity=$evidenceIdentity
-            $candidate.Pattern=@($pattern);$candidate.Evidence=[string[]]@($Experience.SpecimenName)
+            $candidate.Pattern=@($pattern);$candidate.AttributedPatterns=$patternGroups;$candidate.Evidence=[string[]]@($Experience.SpecimenName)
             $testedRep=Invoke-ApplyMutation $currentRep $candidate
             $testedMeasure=& $measure -History $Experience -Rep $testedRep -RepVersion 'V_Candidate'
             $candidateEvaluations++
@@ -380,11 +401,13 @@ function Invoke-PerceptRefine {
         foreach ($tested in $evaluated) {
             if ([object]::ReferenceEquals($tested.Proposal,$proposal)) { continue }
             $tested.Proposal.ReusableRejection=$tested.Reusable
-            [void]$Store.RecordTransition($activeNode,$tested.Representation,$tested.Proposal.Arguments,$attributions.ToArray(),$currentMeasure,$tested.Measure,'rejected',$tested.Proposal)
+            $outcome=if ($tested.Reusable) {'rejected'} else {'deferred'}
+            [void]$Store.RecordTransition($activeNode,$tested.Representation,$tested.Proposal.Arguments,$attributions.ToArray(),$currentMeasure,$tested.Measure,$outcome,$tested.Proposal)
         }
-        if ($null -eq $proposal) { if ($GreedyBest) {break};continue }
+        if ($null -eq $proposal) { if ($compareAll) {break};continue }
         $proposal.EvidenceIdentity = $evidenceIdentity
         $proposal.Pattern=@($pattern)
+        $proposal.AttributedPatterns=$patternGroups
         $proposal.Evidence=[string[]]@($Experience.SpecimenName)
         [void]$triedMutationsOnNode[$activeNode.Id].Add($proposal.ToString())
 

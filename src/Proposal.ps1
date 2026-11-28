@@ -1,7 +1,11 @@
+. (Join-Path $PSScriptRoot 'Expectations.ps1')
+
 class RepresentationMutation {
     [string]$Verb
     [string[]]$Arguments
     [object[]]$Pattern = @()
+    # Separate alternative graph shapes, each with all original attributions.
+    [object[]]$AttributedPatterns = @()
     [string[]]$Evidence = @()
     [string]$EvidenceIdentity = ''
     [bool]$ReusableRejection = $false
@@ -29,12 +33,15 @@ function Copy-RepresentationMutation {
                 throw 'Invalid mutation relation pattern.'
             }
         }
-        $pattern.Add([pscustomobject]@{ Relation = $edge.Relation; From = $edge.From; To = $edge.To })
+        $pattern.Add((Copy-PerceptRelationEdge $edge))
     }
     foreach ($id in $Mutation.Evidence) {
         if (-not $id -or $id.Length -gt 1024) { throw 'Invalid mutation evidence identity.' }
     }
     $copy.Pattern = $pattern.ToArray()
+    $copy.AttributedPatterns = @(foreach ($group in $Mutation.AttributedPatterns) {
+        [pscustomobject]@{Pattern=@($group.Pattern | ForEach-Object { Copy-PerceptRelationEdge $_ });Attributions=[object[]]$group.Attributions.Clone();Matchable=$group.Matchable;SkipReason=$group.SkipReason}
+    })
     $copy.Evidence = [string[]]$Mutation.Evidence.Clone()
     $copy.EvidenceIdentity = $Mutation.EvidenceIdentity
     $copy.ReusableRejection = $Mutation.ReusableRejection

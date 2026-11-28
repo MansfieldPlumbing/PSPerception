@@ -40,7 +40,7 @@ function Get-RefinementEvidenceIdentity {
         [void]$text.Append(';record;')
     }
     # Include the authored admission/predictor implementation in rejection scope.
-    foreach ($name in @('Refine.ps1','Prediction.ps1','Representation.ps1','Proposal.ps1','ObservationRecord.ps1','Analogy.ps1')) {
+    foreach ($name in @('Refine.ps1','Prediction.ps1','Representation.ps1','Proposal.ps1','ObservationRecord.ps1','Analogy.ps1','Expectations.ps1')) {
         [void]$text.Append((Get-FileHash -LiteralPath (Join-Path $PSScriptRoot $name) -Algorithm SHA256).Hash)
     }
     [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($text.ToString())))
@@ -83,16 +83,16 @@ function Find-PerceptRoleBinding {
     param([Parameter(Mandatory)][object[]]$SourcePattern,[Parameter(Mandatory)][object[]]$TargetPattern,[ValidateRange(1,4096)][int]$BindingBudget=256,[switch]$InferRelationBindings)
     Test-PerceptRelationPattern $SourcePattern
     Test-PerceptRelationPattern $TargetPattern
-    if ($SourcePattern.Count -ne $TargetPattern.Count) { return [pscustomobject]@{Status='DifferentTopology';Bindings=@();BindingAttempts=0} }
+    if ($SourcePattern.Count -ne $TargetPattern.Count) { return [pscustomobject]@{Status='DifferentTopology';Bindings=@();RelationBindings=@();EdgeBindings=@();BindingAttempts=0;SearchComplete=$true;SourcePattern=@($SourcePattern | ForEach-Object { Copy-PerceptRelationEdge $_ });TargetPattern=@($TargetPattern | ForEach-Object { Copy-PerceptRelationEdge $_ });RelationEquivalence='NotProved'} }
     $stack=[Collections.Generic.Stack[object]]::new()
     $stack.Push([pscustomobject]@{Index=0;Map=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal);RelationMap=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal);Used=[int[]]@()})
-    $attempts=0;$solutions=[Collections.Generic.List[object]]::new();$relationSolutions=[Collections.Generic.List[object]]::new()
+    $attempts=0;$solutions=[Collections.Generic.List[object]]::new();$relationSolutions=[Collections.Generic.List[object]]::new();$edgeSolutions=[Collections.Generic.List[object]]::new();$complete=$true
     while ($stack.Count -gt 0) {
         $state=$stack.Pop()
         if ($state.Index -eq $SourcePattern.Count) {
             $solutions.Add($state.Map)
             $relationSolutions.Add($state.RelationMap)
-            if ($solutions.Count -gt 1) { return [pscustomobject]@{Status='Ambiguous';Bindings=@();BindingAttempts=$attempts} }
+            $edgeSolutions.Add([int[]]$state.Used.Clone())
             continue
         }
         $source=$SourcePattern[$state.Index]
@@ -101,7 +101,7 @@ function Find-PerceptRoleBinding {
             $target=$TargetPattern[$i]
             if (-not $InferRelationBindings -and -not [StringComparer]::Ordinal.Equals($source.Relation,$target.Relation)) { continue }
             $attempts++
-            if ($attempts -gt $BindingBudget) { return [pscustomobject]@{Status='BudgetExhausted';Bindings=@();BindingAttempts=$BindingBudget} }
+            if ($attempts -gt $BindingBudget) { $complete=$false;break }
             $map=[Collections.Generic.Dictionary[string,string]]::new($state.Map,[StringComparer]::Ordinal)
             $relationMap=[Collections.Generic.Dictionary[string,string]]::new($state.RelationMap,[StringComparer]::Ordinal)
             if ($InferRelationBindings) {
@@ -123,15 +123,36 @@ function Find-PerceptRoleBinding {
             }
             if ($valid) { $stack.Push([pscustomobject]@{Index=$state.Index+1;Map=$map;RelationMap=$relationMap;Used=[int[]]@($state.Used+$i)}) }
         }
+        if (-not $complete) { break }
     }
-    [pscustomobject]@{Status=$(if ($solutions.Count -eq 1) {'Matched'} else {'DifferentTopology'});Bindings=$solutions.ToArray();RelationBindings=$relationSolutions.ToArray();BindingAttempts=$attempts;RelationEquivalence='NotProved'}
+    [pscustomobject]@{Status=$(if (-not $complete) {'BudgetExhausted'} elseif ($solutions.Count -gt 1) {'Ambiguous'} elseif ($solutions.Count -eq 1) {'Matched'} else {'DifferentTopology'});Bindings=$solutions.ToArray();RelationBindings=$relationSolutions.ToArray();EdgeBindings=$edgeSolutions.ToArray();BindingAttempts=[Math]::Min($attempts,$BindingBudget);SearchComplete=$complete;SourcePattern=@($SourcePattern | ForEach-Object { Copy-PerceptRelationEdge $_ });TargetPattern=@($TargetPattern | ForEach-Object { Copy-PerceptRelationEdge $_ });RelationEquivalence='NotProved'}
+}
+
+# Group only identical symbolic graph shapes; original witnesses remain distinct.
+# This is not an equivalence judgment about their referents.
+function Get-AttributedPerceptPatterns {
+    param([object[]]$Attributions)
+    $groups=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    foreach ($attribution in $Attributions) {
+        if ($attribution.Pattern.Count -eq 0) { continue }
+        $keys=[string[]]@(foreach ($edge in $attribution.Pattern) { $edge.Relation.Length.ToString()+':'+$edge.Relation+$edge.From.Length.ToString()+':'+$edge.From+$edge.To.Length.ToString()+':'+$edge.To })
+        [Array]::Sort($keys,[StringComparer]::Ordinal)
+        $key=[string]::Join('', $keys)
+        if (-not $groups.ContainsKey($key)) {
+            $matchable=$true;$reason=''
+            try { Test-PerceptRelationPattern $attribution.Pattern } catch { $matchable=$false;$reason=$_.Exception.Message }
+            $groups.Add($key,[pscustomobject]@{Pattern=$attribution.Pattern;Attributions=[Collections.Generic.List[object]]::new();Matchable=$matchable;SkipReason=$reason})
+        }
+        $groups[$key].Attributions.Add($attribution)
+    }
+    foreach ($group in $groups.Values) { [pscustomobject]@{Pattern=$group.Pattern;Attributions=$group.Attributions.ToArray();Matchable=$group.Matchable;SkipReason=$group.SkipReason} }
 }
 
 function Get-AnalogicalPerceptProposals {
     [CmdletBinding()]
     param([Parameter(Mandatory)][object[]]$Pattern,[Parameter(Mandatory)][PerceptionStore]$Store,[ValidateRange(1,4096)][int]$BindingBudget=256,[ValidateRange(1,4096)][int]$NodeBudget=256,[switch]$InferRelationBindings)
     Test-PerceptRelationPattern $Pattern
-    $proposals=[Collections.Generic.List[object]]::new();$attempts=0;$status='Completed'
+    $proposals=[Collections.Generic.List[object]]::new();$matches=[Collections.Generic.List[object]]::new();$attempts=0;$status='Completed'
     # Only current-path retained percepts are knowledge; abandoned kept branches are not active.
     $path=[Collections.Generic.List[PerceptionProvenanceNode]]::new();$node=$Store.Current
     $visited=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -141,23 +162,32 @@ function Get-AnalogicalPerceptProposals {
         $path.Add($node);$node=if ($node.Parents.Count -gt 0) {$node.Parents[0]} else {$null}
     }
     foreach ($node in $path) {
-        if ($node.Outcome -cne 'kept' -or $node.Proposal -isnot [RepresentationMutation] -or $node.Proposal.Pattern.Count -eq 0) { continue }
+        if ($node.Outcome -cne 'kept' -or $node.Proposal -isnot [RepresentationMutation]) { continue }
+        $groups=@($node.Proposal.AttributedPatterns)
+        if ($groups.Count -eq 0 -and $node.Proposal.Pattern.Count -gt 0) { $groups=@([pscustomobject]@{Pattern=$node.Proposal.Pattern;Attributions=@();Matchable=$true;SkipReason=''}) }
+        foreach ($group in $groups) {
+        if (-not $group.Matchable) { $matches.Add([pscustomobject]@{SourceNode=$node.Id;SourceGroup=$group;Match=$null;Status='UnsupportedGraph'});continue }
         $remaining=$BindingBudget-$attempts
         if ($remaining -le 0) { $status='BindingBudgetExhausted';break }
-        $match=Find-PerceptRoleBinding $node.Proposal.Pattern $Pattern -BindingBudget $remaining -InferRelationBindings:$InferRelationBindings
+        $match=Find-PerceptRoleBinding $group.Pattern $Pattern -BindingBudget $remaining -InferRelationBindings:$InferRelationBindings
         $attempts+=$match.BindingAttempts
+        $matches.Add([pscustomobject]@{SourceNode=$node.Id;SourceGroup=$group;Match=$match})
         if ($match.Status -ceq 'BudgetExhausted') { $status='BindingBudgetExhausted';break }
-        if ($match.Status -cne 'Matched') { continue }
-        $map=$match.Bindings[0];$arguments=[Collections.Generic.List[string]]::new();$applicable=$true
+        if ($match.Status -cnotin @('Matched','Ambiguous')) { continue }
+        for ($bindingIndex=0;$bindingIndex -lt $match.Bindings.Count;$bindingIndex++) {
+        $map=$match.Bindings[$bindingIndex];$arguments=[Collections.Generic.List[string]]::new();$applicable=$true
         foreach ($argument in $node.Proposal.Arguments) {
             if (-not $map.ContainsKey($argument)) { $applicable=$false;break }
             $arguments.Add($map[$argument])
         }
         if (-not $applicable) { continue }
         $mutation=[RepresentationMutation]::new($node.Proposal.Verb,$arguments.ToArray())
-        $mutation.Pattern=@($Pattern | ForEach-Object { [pscustomobject]@{Relation=$_.Relation;From=$_.From;To=$_.To} })
+        $mutation.Pattern=@($Pattern | ForEach-Object { Copy-PerceptRelationEdge $_ })
         $mutation.Evidence=[string[]]@($node.Proposal.Evidence)
-        $proposals.Add([pscustomobject]@{Mutation=$mutation;SourceNode=$node.Id;RoleBindings=$map;RelationBindings=$match.RelationBindings[0];RelationEquivalence='NotProved';Status='ProposalOnly'})
+        $proposals.Add([pscustomobject]@{Mutation=$mutation;SourceNode=$node.Id;RoleBindings=$map;RelationBindings=$match.RelationBindings[$bindingIndex];EdgeBindings=$match.EdgeBindings[$bindingIndex];BindingStatus=$match.Status;RelationEquivalence='NotProved';Status='ProposalOnly';Match=$match})
+        }
+        }
+        if ($status -ceq 'BindingBudgetExhausted') { break }
     }
-    [pscustomobject]@{Proposals=$proposals.ToArray();BindingAttempts=$attempts;NodesVisited=$path.Count;SearchStatus=$status;Admission='NotPerformed'}
+    [pscustomobject]@{Proposals=$proposals.ToArray();Matches=$matches.ToArray();BindingAttempts=$attempts;NodesVisited=$path.Count;SearchStatus=$status;Admission='NotPerformed'}
 }

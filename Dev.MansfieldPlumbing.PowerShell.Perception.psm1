@@ -21,6 +21,7 @@ Export-ModuleMember -Function @(
     'New-PerceptExpectation'
     'Measure-PerceptSurprise'
     'Get-SurpriseAttribution'
+    'Get-PerceptDiscriminatingExpectations'
     'Find-PerceptRoleBinding'
     'Get-AnalogicalPerceptProposals'
     'Get-PerceptProposalHistory'
